@@ -4663,6 +4663,7 @@ mod tests {
                 },
                 experimental: ExperimentalConfig::default(),
             },
+            larp: None,
         }
     }
 

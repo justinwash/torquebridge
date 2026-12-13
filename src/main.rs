@@ -13,8 +13,9 @@ use torquebridge::diagnostics::{
 };
 use torquebridge::effect_engine::{EffectEngine, steering_filter_coefficient};
 use torquebridge::frontends::forza_vjoy::{
-    InputFrame, InputMapper, RegisteredFfbCallback, VJoyDevice,
+    InputFrame, InputMapper, RegisteredFfbCallback, RuntimeUpdate, VJoyDevice,
 };
+use torquebridge::frontends::larp_udp::LarpRuntime;
 use torquebridge::inputs::WinmmJoystick;
 use torquebridge::profile::{FfbProfile, ProfileWatcher, load_profile};
 use torquebridge::ui::run_profile_editor;
@@ -348,12 +349,19 @@ fn main() -> Result<()> {
                 profile.as_deref().map(ProfileWatcher::new).transpose()?
             };
 
-            let vjoy = VJoyDevice::initialize(id)?;
-            if !vjoy.is_ffb_capable() {
-                return Err(anyhow!("vJoy device {id} is not FFB-capable"));
-            }
-
-            let callback = RegisteredFfbCallback::register(vjoy, settings)?;
+            let mut callback = match effective_profile.larp.clone().filter(|larp| larp.enabled) {
+                Some(larp) => Ingress::Larp(LarpRuntime::bind(
+                    larp,
+                    settings.calibration.clone(),
+                )?),
+                None => {
+                    let vjoy = VJoyDevice::initialize(id)?;
+                    if !vjoy.is_ffb_capable() {
+                        return Err(anyhow!("vJoy device {id} is not FFB-capable"));
+                    }
+                    Ingress::Forza(RegisteredFfbCallback::register(vjoy, settings)?)
+                }
+            };
             let direct_input = DirectInput::create()?;
             let mut output = direct_input.open_configured_ffb_device(&controllers)?;
             let mut steering_input = steering_device.map(WinmmJoystick::open).transpose()?;
@@ -378,8 +386,8 @@ fn main() -> Result<()> {
             telemetry.refresh_filter_coefficient(&active_settings);
 
             println!(
-                "registered FFB bridge on vJoy device {}; forwarding translated output to DirectInput device '{}' every {} ms",
-                callback.id(),
+                "registered FFB bridge on {}; forwarding translated output to DirectInput device '{}' every {} ms",
+                callback.label(),
                 output.info().instance_name,
                 poll_ms
             );
@@ -398,8 +406,7 @@ fn main() -> Result<()> {
                 DiagnosticCategory::Startup,
                 "Bridge startup snapshot",
                 vec![
-                    DiagnosticField::new("vjoy_id", callback.id().to_string()),
-                    DiagnosticField::new("ffb_capable", callback.is_ffb_capable().to_string()),
+                    DiagnosticField::new("ingress", callback.label()),
                     DiagnosticField::new("profile", profile_name.clone()),
                     DiagnosticField::new("poll_ms", poll_ms.to_string()),
                     DiagnosticField::new("output_device", output.info().instance_name.clone()),
@@ -475,7 +482,7 @@ fn main() -> Result<()> {
                 if let Some(watcher) = profile_watcher.as_mut() {
                     match watcher.reload_if_changed() {
                         Ok(Some(reloaded_profile)) => {
-                            callback.replace_settings(reloaded_profile.ffb_parameters.clone())?;
+                            callback.replace(&reloaded_profile)?;
                             active_settings = reloaded_profile.ffb_parameters.clone();
                             telemetry.set_calibration(&active_settings);
                             telemetry.refresh_filter_coefficient(&active_settings);
@@ -711,6 +718,51 @@ fn maybe_hide_console_for_ui_launch(command: &Command) {
 
 #[cfg(not(windows))]
 fn maybe_hide_console_for_ui_launch(_command: &Command) {}
+
+/// Where forces come from: a game's vJoy packets (Forza) or larp's car
+/// state (GTA VI).
+enum Ingress {
+    Forza(RegisteredFfbCallback),
+    Larp(LarpRuntime),
+}
+
+impl Ingress {
+    fn label(&self) -> String {
+        match self {
+            Ingress::Forza(callback) => format!(
+                "vJoy device {} (ffb_capable={})",
+                callback.id(),
+                callback.is_ffb_capable()
+            ),
+            Ingress::Larp(runtime) => format!("larp car state on UDP 127.0.0.1:{}", runtime.port()),
+        }
+    }
+
+    fn replace(&mut self, profile: &FfbProfile) -> Result<()> {
+        match self {
+            Ingress::Forza(callback) => callback.replace_settings(profile.ffb_parameters.clone())?,
+            Ingress::Larp(runtime) => runtime.replace(
+                profile.larp.clone().unwrap_or_default(),
+                profile.ffb_parameters.calibration.clone(),
+            ),
+        }
+        Ok(())
+    }
+
+    fn update_steering_state(&mut self, steering_state: i32) -> Result<()> {
+        if let Ingress::Forza(callback) = self {
+            callback.update_steering_state(steering_state)?;
+        }
+        Ok(())
+    }
+
+    fn take_pending_update(&mut self) -> Result<Option<RuntimeUpdate>> {
+        Ok(match self {
+            Ingress::Forza(callback) => callback.take_pending_update()?,
+            Ingress::Larp(runtime) => runtime.poll(),
+        })
+    }
+}
 
 fn load_effective_profile(
     config: &str,

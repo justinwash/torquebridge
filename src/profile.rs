@@ -1,4 +1,5 @@
 use crate::config::{ControllerConfig, FfbParamsConfig};
+use crate::frontends::larp_udp::LarpConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,10 @@ pub struct FfbProfile {
     pub runtime_controllers: Option<Vec<ControllerConfig>>,
     #[serde(rename = "FFBParameters")]
     pub ffb_parameters: FfbParamsConfig,
+    /// Forces made from larp's car state (GTA VI) instead of a game's vJoy
+    /// packets, when present and enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub larp: Option<LarpConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +102,7 @@ impl FfbProfile {
             runtime_config_path: None,
             runtime_controllers: None,
             ffb_parameters,
+            larp: None,
         }
     }
 
@@ -257,6 +263,7 @@ mod tests {
             runtime_config_path: Some("configuration.json".to_string()),
             runtime_controllers: None,
             ffb_parameters: settings(),
+            larp: None,
         };
 
         assert_eq!(profile.resolved_steering_device(Some(7)), Some(7));
