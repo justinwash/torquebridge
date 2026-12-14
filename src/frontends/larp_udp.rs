@@ -78,7 +78,8 @@ pub struct LarpConfig {
     /// Spring when not at the wheel (on foot, paused, no packets).
     pub idle_spring: f32,
     /// Flip the direction of the slide center and push (if the wheel turns
-    /// into the slide the wrong way).
+    /// into the slide the wrong way). Cornering weight is not flipped: its
+    /// direction was felt on the wheel (2026-12-13).
     pub invert: bool,
 }
 
@@ -101,8 +102,8 @@ impl Default for LarpConfig {
             rumble_gain: 0.35,
             rumble_low_period_ms: 60,
             rumble_high_period_ms: 25,
-            corner_weight: 0.3,
-            corner_full_g: 1.0,
+            corner_weight: 0.6,
+            corner_full_g: 0.8,
             jolt_gain: 0.7,
             jolt_from_g: 2.5,
             jolt_full_g: 12.0,
@@ -290,7 +291,7 @@ pub fn forces(state: Option<&CarState>, shocks: Shocks, c: &LarpConfig) -> Force
         spring_center: sign
             * (slide * c.slide_center_per_deg).clamp(-c.slide_center_max, c.slide_center_max),
         damper: (c.damper_base + c.damper_speed * sf).clamp(0.0, 1.0),
-        constant: (sign * (corner + push)).clamp(-1.0, 1.0),
+        constant: (corner + sign * push).clamp(-1.0, 1.0),
         rumble: vibration.clamp(0.0, 1.0),
         rumble_period_ms: period,
     }
@@ -311,6 +312,12 @@ fn metadata() -> EffectMetadata {
 fn k(v: f32) -> i32 {
     (v * 10_000.0).round().clamp(-10_000.0, 10_000.0) as i32
 }
+
+/// DirectInput's constant force on the FFBeast pushes toward the axis' low
+/// end for a positive magnitude (felt 2026-12-13: cornering weight pulled
+/// into turns), the opposite of the condition's center offset, so
+/// [`Forces::constant`] (positive to the right) goes out negated.
+const CONSTANT_SIGN: f32 = -1.0;
 
 /// Wheel commands for `f`, with the profile's Calibration gains.
 pub fn commands(f: &Forces, cal: &CalibrationConfig) -> Vec<WheelCommand> {
@@ -339,7 +346,7 @@ pub fn commands(f: &Forces, cal: &CalibrationConfig) -> Vec<WheelCommand> {
         condition(EffectKind::Damper, damper, 1.0, 0.0),
         WheelCommand::Constant(ConstantCommand {
             metadata: metadata(),
-            magnitude: k(f.constant * out * cal.const_gain.clamp(0.0, 2.0)),
+            magnitude: k(CONSTANT_SIGN * f.constant * out * cal.const_gain.clamp(0.0, 2.0)),
         }),
         WheelCommand::Periodic(PeriodicCommand {
             metadata: metadata(),
@@ -510,10 +517,21 @@ mod tests {
         let s = |a: f32| CarState::parse(&moving(PLAYING | AT_WHEEL, 0, [20.0, 0.0, 0.0], a, (0.0, 0.0))).unwrap();
         assert_eq!(forces(Some(&s(0.0)), Shocks::default(), &c).constant, 0.0);
         let right = forces(Some(&s(G * 0.5)), Shocks::default(), &c).constant;
-        assert!((right + 0.5 * c.corner_weight).abs() < 1e-5, "{right}");
+        assert!((right + 0.5 / c.corner_full_g * c.corner_weight).abs() < 1e-5, "{right}");
         assert!((forces(Some(&s(-3.0 * G)), Shocks::default(), &c).constant - c.corner_weight).abs() < 1e-5);
         let inverted = LarpConfig { invert: true, ..c.clone() };
-        assert!(forces(Some(&s(G * 0.5)), Shocks::default(), &inverted).constant > 0.0);
+        assert_eq!(
+            forces(Some(&s(G * 0.5)), Shocks::default(), &inverted).constant,
+            right,
+            "invert is for the slide only"
+        );
+        // to the wheel: negated (DirectInput's constant on the FFBeast)
+        let f = Forces { constant: -0.5, ..Forces::default() };
+        let sent = commands(&f, &CalibrationConfig::default()).into_iter().find_map(|c| match c {
+            WheelCommand::Constant(c) => Some(c.magnitude),
+            _ => None,
+        });
+        assert_eq!(sent, Some(5_000));
     }
 
     #[test]
