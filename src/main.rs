@@ -750,8 +750,9 @@ impl Ingress {
     }
 
     fn update_steering_state(&mut self, steering_state: i32) -> Result<()> {
-        if let Ingress::Forza(callback) = self {
-            callback.update_steering_state(steering_state)?;
+        match self {
+            Ingress::Forza(callback) => callback.update_steering_state(steering_state)?,
+            Ingress::Larp(runtime) => runtime.set_wheel(steering_state),
         }
         Ok(())
     }

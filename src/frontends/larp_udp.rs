@@ -9,8 +9,12 @@
 //!   countersteer as the car slides (front tyres align with the direction
 //!   of travel), so the wheel catches a slide by itself;
 //! - damper: firms up with speed;
-//! - constant: cornering weight (against the turn, by sideways g, as tyres
-//!   pull the wheel straight) and an optional push toward the slide;
+//! - constant: cornering weight, toward center by where the wheel is (read
+//!   here, not through the game) times sideways g, as tyres pull the wheel
+//!   straight; zero at center, so the game's lag cannot throw the wheel
+//!   across it (2026-12-13: a push by sideways g alone swung the wheel side
+//!   to side every 0.7 s after a turn); and an optional push toward the
+//!   slide;
 //! - sine: the strongest of the game's pad rumble, a jolt on impacts and
 //!   landings (a sudden change of speed, in g), and road texture (the car's
 //!   vertical motion);
@@ -57,10 +61,12 @@ pub struct LarpConfig {
     pub rumble_gain: f32,
     pub rumble_low_period_ms: i32,
     pub rumble_high_period_ms: i32,
-    /// Constant force against the turn (0-1 of full) at `corner_full_g` of
-    /// sideways acceleration: the wheel weighs more in a hard corner.
+    /// Constant force toward center (0-1 of full) at `corner_full_g` of
+    /// sideways acceleration with the wheel `corner_band` (0-1 of half
+    /// travel) or more off center: the wheel weighs more in a hard corner.
     pub corner_weight: f32,
     pub corner_full_g: f32,
+    pub corner_band: f32,
     /// Impacts and landings: a change of speed between frames past
     /// `jolt_from_g` starts a jolt, full at `jolt_full_g`; it dies away over
     /// about `jolt_ms`, as vibration of `jolt_period_ms`.
@@ -93,7 +99,7 @@ impl Default for LarpConfig {
             spring_speed: 0.35,
             spring_saturation: 0.4,
             damper_base: 0.08,
-            damper_speed: 0.2,
+            damper_speed: 0.3,
             slide_center_per_deg: 0.025,
             slide_center_max: 0.6,
             slide_push: 0.0,
@@ -102,8 +108,9 @@ impl Default for LarpConfig {
             rumble_gain: 0.35,
             rumble_low_period_ms: 60,
             rumble_high_period_ms: 25,
-            corner_weight: 0.6,
+            corner_weight: 0.35,
             corner_full_g: 0.8,
+            corner_band: 0.2,
             jolt_gain: 0.7,
             jolt_from_g: 2.5,
             jolt_full_g: 12.0,
@@ -253,7 +260,9 @@ impl ShockTracker {
     }
 }
 
-pub fn forces(state: Option<&CarState>, shocks: Shocks, c: &LarpConfig) -> Forces {
+/// `wheel`: the wheel's position, -1 (full left) to 1 (full right) of its
+/// travel, read by the bridge; `None` while it cannot be read.
+pub fn forces(state: Option<&CarState>, shocks: Shocks, wheel: Option<f32>, c: &LarpConfig) -> Forces {
     let idle = Forces {
         spring: c.idle_spring,
         spring_saturation: c.spring_saturation,
@@ -281,15 +290,19 @@ pub fn forces(state: Option<&CarState>, shocks: Shocks, c: &LarpConfig) -> Force
     ]
     .into_iter()
     .fold((0.0, rumble_period_ms), |best, v| if v.0 > best.0 { v } else { best });
-    // Turning right the car accelerates to the right; the tyres pull the
-    // wheel back left.
-    let corner = -c.corner_weight * (s.accel_right / (c.corner_full_g.max(0.1) * G)).clamp(-1.0, 1.0);
     let push = c.slide_push * (slide / c.slide_full_deg.max(1.0)).clamp(-1.0, 1.0);
+    let spring_center =
+        sign * (slide * c.slide_center_per_deg).clamp(-c.slide_center_max, c.slide_center_max);
+    // The tyres pull the wheel toward where the spring centers, harder the
+    // harder the car corners.
+    let load = (s.accel_right.abs() / (c.corner_full_g.max(0.1) * G)).clamp(0.0, 1.0);
+    let corner = wheel.map_or(0.0, |pos| {
+        -c.corner_weight * load * ((pos - spring_center) / c.corner_band.max(0.01)).clamp(-1.0, 1.0)
+    });
     Forces {
         spring: (c.spring_base + c.spring_speed * sf).clamp(0.0, 1.0),
         spring_saturation: c.spring_saturation.clamp(0.0, 1.0),
-        spring_center: sign
-            * (slide * c.slide_center_per_deg).clamp(-c.slide_center_max, c.slide_center_max),
+        spring_center,
         damper: (c.damper_base + c.damper_speed * sf).clamp(0.0, 1.0),
         constant: (corner + sign * push).clamp(-1.0, 1.0),
         rumble: vibration.clamp(0.0, 1.0),
@@ -374,6 +387,7 @@ pub struct LarpRuntime {
     packets: u64,
     shocks: ShockTracker,
     polled: Option<Instant>,
+    wheel: Option<f32>,
 }
 
 impl LarpRuntime {
@@ -389,6 +403,7 @@ impl LarpRuntime {
             packets: 0,
             shocks: ShockTracker::default(),
             polled: None,
+            wheel: None,
         })
     }
 
@@ -402,6 +417,11 @@ impl LarpRuntime {
 
     pub fn latest(&self) -> Option<CarState> {
         self.state.map(|(s, _)| s)
+    }
+
+    /// The wheel's X as the bridge reads it (WinMM, 0 to 65535).
+    pub fn set_wheel(&mut self, x: i32) {
+        self.wheel = Some(((x as f32 - 32_767.5) / 32_767.5).clamp(-1.0, 1.0));
     }
 
     pub fn replace(&mut self, config: LarpConfig, calibration: CalibrationConfig) {
@@ -427,7 +447,7 @@ impl LarpRuntime {
         }
         let live = self.state.filter(|(_, at)| at.elapsed() < STALE).map(|(s, _)| s);
         let shocks = if live.is_some() { self.shocks.shocks } else { Shocks::default() };
-        let commands = commands(&forces(live.as_ref(), shocks, &self.config), &self.calibration);
+        let commands = commands(&forces(live.as_ref(), shocks, self.wheel, &self.config), &self.calibration);
         let due = match &self.sent {
             None => true,
             Some((last, at)) => {
@@ -478,8 +498,8 @@ mod tests {
     fn idle_without_a_driver() {
         let c = LarpConfig::default();
         let on_foot = CarState::parse(&packet(PLAYING, 1.4, 0.0, (0.0, 0.0))).unwrap();
-        assert_eq!(forces(Some(&on_foot), Shocks::default(), &c).spring, c.idle_spring);
-        assert_eq!(forces(None, Shocks::default(), &c).constant, 0.0);
+        assert_eq!(forces(Some(&on_foot), Shocks::default(), None, &c).spring, c.idle_spring);
+        assert_eq!(forces(None, Shocks::default(), None, &c).constant, 0.0);
     }
 
     #[test]
@@ -487,18 +507,18 @@ mod tests {
         let c = LarpConfig::default();
         let slow = CarState::parse(&packet(PLAYING | AT_WHEEL, 2.0, 0.0, (0.0, 0.0))).unwrap();
         let fast = CarState::parse(&packet(PLAYING | AT_WHEEL, 30.0, 0.0, (0.0, 0.0))).unwrap();
-        assert!(forces(Some(&fast), Shocks::default(), &c).spring > forces(Some(&slow), Shocks::default(), &c).spring);
-        assert_eq!(forces(Some(&fast), Shocks::default(), &c).spring_center, 0.0);
+        assert!(forces(Some(&fast), Shocks::default(), None, &c).spring > forces(Some(&slow), Shocks::default(), None, &c).spring);
+        assert_eq!(forces(Some(&fast), Shocks::default(), None, &c).spring_center, 0.0);
         // 10 degrees of slide to the right: center moves right by 0.25.
         let r = 30.0 * 10f32.to_radians().tan();
         let sliding = CarState::parse(&packet(PLAYING | AT_WHEEL, 30.0, r, (0.0, 0.0))).unwrap();
-        let f = forces(Some(&sliding), Shocks::default(), &c);
+        let f = forces(Some(&sliding), Shocks::default(), None, &c);
         assert!((f.spring_center - 0.25).abs() < 1e-3, "{f:?}");
         let inverted = LarpConfig { invert: true, ..c.clone() };
-        assert!((forces(Some(&sliding), Shocks::default(), &inverted).spring_center + 0.25).abs() < 1e-3);
+        assert!((forces(Some(&sliding), Shocks::default(), None, &inverted).spring_center + 0.25).abs() < 1e-3);
         // no slide worked out while barely moving
         let creeping = CarState::parse(&packet(PLAYING | AT_WHEEL, 1.0, 1.0, (0.0, 0.0))).unwrap();
-        assert_eq!(forces(Some(&creeping), Shocks::default(), &c).spring_center, 0.0);
+        assert_eq!(forces(Some(&creeping), Shocks::default(), None, &c).spring_center, 0.0);
     }
 
     #[test]
@@ -506,25 +526,31 @@ mod tests {
         let c = LarpConfig::default();
         let low = CarState::parse(&packet(PLAYING | AT_WHEEL, 5.0, 0.0, (0.8, 0.2))).unwrap();
         let high = CarState::parse(&packet(PLAYING | AT_WHEEL, 5.0, 0.0, (0.1, 0.6))).unwrap();
-        assert_eq!(forces(Some(&low), Shocks::default(), &c).rumble_period_ms, c.rumble_low_period_ms);
-        assert_eq!(forces(Some(&high), Shocks::default(), &c).rumble_period_ms, c.rumble_high_period_ms);
-        assert!((forces(Some(&low), Shocks::default(), &c).rumble - 0.8 * c.rumble_gain).abs() < 1e-6);
+        assert_eq!(forces(Some(&low), Shocks::default(), None, &c).rumble_period_ms, c.rumble_low_period_ms);
+        assert_eq!(forces(Some(&high), Shocks::default(), None, &c).rumble_period_ms, c.rumble_high_period_ms);
+        assert!((forces(Some(&low), Shocks::default(), None, &c).rumble - 0.8 * c.rumble_gain).abs() < 1e-6);
     }
 
     #[test]
-    fn corners_weigh_against_the_turn() {
+    fn corners_weigh_toward_center_by_where_the_wheel_is() {
         let c = LarpConfig::default();
         let s = |a: f32| CarState::parse(&moving(PLAYING | AT_WHEEL, 0, [20.0, 0.0, 0.0], a, (0.0, 0.0))).unwrap();
-        assert_eq!(forces(Some(&s(0.0)), Shocks::default(), &c).constant, 0.0);
-        let right = forces(Some(&s(G * 0.5)), Shocks::default(), &c).constant;
-        assert!((right + 0.5 / c.corner_full_g * c.corner_weight).abs() < 1e-5, "{right}");
-        assert!((forces(Some(&s(-3.0 * G)), Shocks::default(), &c).constant - c.corner_weight).abs() < 1e-5);
+        let at = |a: f32, wheel: Option<f32>| forces(Some(&s(a)), Shocks::default(), wheel, &c).constant;
+        // no sideways g, no wheel reading, or the wheel at center: nothing
+        assert_eq!(at(0.0, Some(0.3)), 0.0);
+        assert_eq!(at(G, None), 0.0);
+        assert_eq!(at(G, Some(0.0)), 0.0);
+        // wheel right in a corner: pulled left, full past the band at full g
+        assert!((at(G, Some(0.5)) + c.corner_weight).abs() < 1e-5);
+        let half = at(0.4 * G, Some(c.corner_band / 2.0));
+        assert!((half + c.corner_weight * 0.5 * 0.5).abs() < 1e-5, "{half}");
+        // the car still turning right with the wheel back past center (the
+        // game's lag): the pull is toward center, now to the right
+        assert!(at(G, Some(-0.1)) > 0.0);
+        // either way the car turns, only the wheel's side matters
+        assert_eq!(at(-G, Some(0.5)), at(G, Some(0.5)));
         let inverted = LarpConfig { invert: true, ..c.clone() };
-        assert_eq!(
-            forces(Some(&s(G * 0.5)), Shocks::default(), &inverted).constant,
-            right,
-            "invert is for the slide only"
-        );
+        assert_eq!(forces(Some(&s(G)), Shocks::default(), Some(0.5), &inverted).constant, at(G, Some(0.5)));
         // to the wheel: negated (DirectInput's constant on the FFBeast)
         let f = Forces { constant: -0.5, ..Forces::default() };
         let sent = commands(&f, &CalibrationConfig::default()).into_iter().find_map(|c| match c {
@@ -532,6 +558,18 @@ mod tests {
             _ => None,
         });
         assert_eq!(sent, Some(5_000));
+    }
+
+    #[test]
+    fn the_wheel_position_reads_from_winmm_x() {
+        let c = LarpConfig { enabled: true, port: 0, ..LarpConfig::default() };
+        let mut rt = LarpRuntime::bind(c, CalibrationConfig::default()).unwrap();
+        rt.set_wheel(65_535);
+        assert!((rt.wheel.unwrap() - 1.0).abs() < 1e-4);
+        rt.set_wheel(0);
+        assert!((rt.wheel.unwrap() + 1.0).abs() < 1e-4);
+        rt.set_wheel(32_768);
+        assert!(rt.wheel.unwrap().abs() < 1e-4);
     }
 
     #[test]
@@ -549,7 +587,7 @@ mod tests {
         // a wall: 19.7 m/s to 2 m/s in 33 ms, about 55 g
         feed(&mut t, 66_000, [2.0, 0.0, 0.0]);
         assert_eq!(t.shocks.jolt, 1.0);
-        let f = forces(Some(&CarState::parse(&moving(at, 66_000, [2.0, 0.0, 0.0], 0.0, (0.0, 0.0))).unwrap()), t.shocks, &c);
+        let f = forces(Some(&CarState::parse(&moving(at, 66_000, [2.0, 0.0, 0.0], 0.0, (0.0, 0.0))).unwrap()), t.shocks, None, &c);
         assert_eq!((f.rumble, f.rumble_period_ms), (c.jolt_gain, c.jolt_period_ms));
         t.decay(Duration::from_millis(500), &c);
         assert!(t.shocks.jolt < 0.1);
