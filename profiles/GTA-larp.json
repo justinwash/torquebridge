@@ -280,7 +280,10 @@
     "RumbleHighPeriodMs": 25,
     "CornerWeight": 0.35,
     "CornerFullG": 0.8,
-    "CornerBand": 0.2,
+    "CornerBand": 0.1,
+    "CenterBase": 0.05,
+    "CenterSpeed": 0.25,
+    "CenterBand": 0.08,
     "JoltGain": 0.7,
     "JoltFromG": 2.5,
     "JoltFullG": 12.0,
@@ -292,6 +295,7 @@
     "TextureMs": 80.0,
     "TexturePeriodMs": 20,
     "IdleSpring": 0.1,
+    "LogFile": "C:\\Users\\justi\\AppData\\Roaming\\Torquebridge\\larp-drive.csv",
     "Invert": false
   }
 }

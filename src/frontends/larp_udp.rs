@@ -9,7 +9,10 @@
 //!   countersteer as the car slides (front tyres align with the direction
 //!   of travel), so the wheel catches a slide by itself;
 //! - damper: firms up with speed;
-//! - constant: cornering weight, toward center by where the wheel is (read
+//! - constant: centering that builds within a few degrees of center and
+//!   firms up with speed (the spring alone is a slope over the whole 900
+//!   degrees, so nearly nothing near center: 2026-12-13, "a dead zone");
+//!   cornering weight, toward center by where the wheel is (read
 //!   here, not through the game) times sideways g, as tyres pull the wheel
 //!   straight; zero at center, so the game's lag cannot throw the wheel
 //!   across it (2026-12-13: a push by sideways g alone swung the wheel side
@@ -67,6 +70,12 @@ pub struct LarpConfig {
     pub corner_weight: f32,
     pub corner_full_g: f32,
     pub corner_band: f32,
+    /// Constant force toward center (0-1 of full) with the wheel
+    /// `center_band` (0-1 of half travel) or more off center: `center_base`
+    /// standing still, plus `center_speed` at full speed.
+    pub center_base: f32,
+    pub center_speed: f32,
+    pub center_band: f32,
     /// Impacts and landings: a change of speed between frames past
     /// `jolt_from_g` starts a jolt, full at `jolt_full_g`; it dies away over
     /// about `jolt_ms`, as vibration of `jolt_period_ms`.
@@ -83,6 +92,10 @@ pub struct LarpConfig {
     pub texture_period_ms: i32,
     /// Spring when not at the wheel (on foot, paused, no packets).
     pub idle_spring: f32,
+    /// A CSV file each game frame is written to (time, speeds, turn rate,
+    /// the stick the game got, the wheel's position), anew at each start of
+    /// the bridge; empty: none.
+    pub log_file: String,
     /// Flip the direction of the slide center and push (if the wheel turns
     /// into the slide the wrong way). Cornering weight is not flipped: its
     /// direction was felt on the wheel (2026-12-13).
@@ -110,7 +123,10 @@ impl Default for LarpConfig {
             rumble_high_period_ms: 25,
             corner_weight: 0.35,
             corner_full_g: 0.8,
-            corner_band: 0.2,
+            corner_band: 0.1,
+            center_base: 0.05,
+            center_speed: 0.25,
+            center_band: 0.08,
             jolt_gain: 0.7,
             jolt_from_g: 2.5,
             jolt_full_g: 12.0,
@@ -122,6 +138,7 @@ impl Default for LarpConfig {
             texture_ms: 80.0,
             texture_period_ms: 20,
             idle_spring: 0.1,
+            log_file: String::new(),
             invert: false,
         }
     }
@@ -296,15 +313,17 @@ pub fn forces(state: Option<&CarState>, shocks: Shocks, wheel: Option<f32>, c: &
     // The tyres pull the wheel toward where the spring centers, harder the
     // harder the car corners.
     let load = (s.accel_right.abs() / (c.corner_full_g.max(0.1) * G)).clamp(0.0, 1.0);
-    let corner = wheel.map_or(0.0, |pos| {
-        -c.corner_weight * load * ((pos - spring_center) / c.corner_band.max(0.01)).clamp(-1.0, 1.0)
-    });
+    let toward_center = |weight: f32, band: f32| {
+        wheel.map_or(0.0, |pos| -weight * ((pos - spring_center) / band.max(0.01)).clamp(-1.0, 1.0))
+    };
+    let corner = toward_center(c.corner_weight * load, c.corner_band);
+    let centering = toward_center(c.center_base + c.center_speed * sf, c.center_band);
     Forces {
         spring: (c.spring_base + c.spring_speed * sf).clamp(0.0, 1.0),
         spring_saturation: c.spring_saturation.clamp(0.0, 1.0),
         spring_center,
         damper: (c.damper_base + c.damper_speed * sf).clamp(0.0, 1.0),
-        constant: (corner + sign * push).clamp(-1.0, 1.0),
+        constant: (centering + corner + sign * push).clamp(-1.0, 1.0),
         rumble: vibration.clamp(0.0, 1.0),
         rumble_period_ms: period,
     }
@@ -388,6 +407,44 @@ pub struct LarpRuntime {
     shocks: ShockTracker,
     polled: Option<Instant>,
     wheel: Option<f32>,
+    log: Option<FrameLog>,
+}
+
+/// `LarpConfig::log_file`, open.
+struct FrameLog {
+    path: String,
+    out: std::io::BufWriter<std::fs::File>,
+    flushed: Instant,
+}
+
+impl FrameLog {
+    fn open(path: &str) -> std::io::Result<FrameLog> {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        writeln!(out, "t_s,at_wheel,speed_fwd,speed_right,speed_up,yaw_rate,accel_right,steer,wheel")?;
+        Ok(FrameLog { path: path.to_owned(), out, flushed: Instant::now() })
+    }
+
+    fn write(&mut self, s: &CarState, wheel: Option<f32>) {
+        use std::io::Write;
+        let _ = writeln!(
+            self.out,
+            "{:.3},{},{:.3},{:.3},{:.3},{:.4},{:.3},{:.4},{}",
+            s.t_us as f64 * 1e-6,
+            s.at_wheel() as u8,
+            s.speed_fwd,
+            s.speed_right,
+            s.speed_up,
+            s.yaw_rate,
+            s.accel_right,
+            s.steer,
+            wheel.map_or(String::new(), |w| format!("{w:.4}")),
+        );
+        if self.flushed.elapsed() >= Duration::from_millis(500) {
+            let _ = self.out.flush();
+            self.flushed = Instant::now();
+        }
+    }
 }
 
 impl LarpRuntime {
@@ -404,7 +461,9 @@ impl LarpRuntime {
             shocks: ShockTracker::default(),
             polled: None,
             wheel: None,
-        })
+            log: None,
+        }
+        .with_log())
     }
 
     pub fn port(&self) -> u16 {
@@ -428,6 +487,25 @@ impl LarpRuntime {
         self.config = config;
         self.calibration = calibration;
         self.sent = None;
+        self.open_log();
+    }
+
+    fn with_log(mut self) -> Self {
+        self.open_log();
+        self
+    }
+
+    /// Opens `log_file` when it is set and not open yet.
+    fn open_log(&mut self) {
+        let path = self.config.log_file.trim();
+        if path.is_empty() {
+            self.log = None;
+            return;
+        }
+        if self.log.as_ref().is_some_and(|l| l.path == path) {
+            return;
+        }
+        self.log = FrameLog::open(path).ok();
     }
 
     /// Reads every waiting packet, keeps the newest, and returns the wheel
@@ -441,6 +519,11 @@ impl LarpRuntime {
         while let Ok(n) = self.socket.recv(&mut buf) {
             if let Some(s) = CarState::parse(&buf[..n]) {
                 self.shocks.feed(&s, &self.config);
+                if s.flags & FRESH != 0 {
+                    if let Some(log) = self.log.as_mut() {
+                        log.write(&s, self.wheel);
+                    }
+                }
                 self.state = Some((s, now));
                 self.packets += 1;
             }
@@ -533,7 +616,7 @@ mod tests {
 
     #[test]
     fn corners_weigh_toward_center_by_where_the_wheel_is() {
-        let c = LarpConfig::default();
+        let c = LarpConfig { center_base: 0.0, center_speed: 0.0, ..LarpConfig::default() };
         let s = |a: f32| CarState::parse(&moving(PLAYING | AT_WHEEL, 0, [20.0, 0.0, 0.0], a, (0.0, 0.0))).unwrap();
         let at = |a: f32, wheel: Option<f32>| forces(Some(&s(a)), Shocks::default(), wheel, &c).constant;
         // no sideways g, no wheel reading, or the wheel at center: nothing
@@ -558,6 +641,49 @@ mod tests {
             _ => None,
         });
         assert_eq!(sent, Some(5_000));
+    }
+
+    #[test]
+    fn centering_builds_near_center_and_firms_with_speed() {
+        let c = LarpConfig { corner_weight: 0.0, ..LarpConfig::default() };
+        let at = |speed: f32, wheel: f32| {
+            let s = CarState::parse(&moving(PLAYING | AT_WHEEL, 0, [speed, 0.0, 0.0], 0.0, (0.0, 0.0))).unwrap();
+            forces(Some(&s), Shocks::default(), Some(wheel), &c).constant
+        };
+        assert_eq!(at(30.0, 0.0), 0.0);
+        // half the band off center at full speed: half the weight, pulled back
+        assert!((at(30.0, c.center_band / 2.0) + (c.center_base + c.center_speed) / 2.0).abs() < 1e-5);
+        assert!((at(30.0, -0.5) - (c.center_base + c.center_speed)).abs() < 1e-5);
+        assert!((at(0.0, 0.5) + c.center_base).abs() < 1e-5);
+        // on foot: none
+        let foot = CarState::parse(&moving(PLAYING, 0, [1.0, 0.0, 0.0], 0.0, (0.0, 0.0))).unwrap();
+        assert_eq!(forces(Some(&foot), Shocks::default(), Some(0.5), &c).constant, 0.0);
+    }
+
+    #[test]
+    fn the_frame_log_has_a_line_a_fresh_frame() {
+        let path = std::env::temp_dir().join(format!("larp-frame-log-{}.csv", std::process::id()));
+        let c = LarpConfig {
+            enabled: true,
+            port: 0,
+            log_file: path.display().to_string(),
+            ..LarpConfig::default()
+        };
+        let mut rt = LarpRuntime::bind(c, CalibrationConfig::default()).unwrap();
+        let to = rt.socket.local_addr().unwrap();
+        rt.set_wheel(40_000);
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&moving(PLAYING | AT_WHEEL | FRESH, 1_500_000, [12.0, 0.5, 0.0], 2.0, (0.0, 0.0)), to).unwrap();
+        tx.send_to(&moving(PLAYING | AT_WHEEL, 1_510_000, [12.0, 0.5, 0.0], 2.0, (0.0, 0.0)), to).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        rt.poll();
+        drop(rt);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].starts_with("1.500,1,12.000,0.500,"), "{}", lines[1]);
+        assert!(lines[1].ends_with(",0.2207"), "{}", lines[1]);
     }
 
     #[test]
