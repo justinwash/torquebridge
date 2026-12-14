@@ -3235,6 +3235,13 @@ fn save_window_profile(
         }
     }
     updated.runtime_config_path = None;
+    // The studio has no controls for the Larp section: the file is where it
+    // is edited (and hot-reloaded), so a save keeps the file's own.
+    if let Ok(on_disk) = load_profile(path) {
+        if on_disk.larp.is_some() {
+            updated.larp = on_disk.larp;
+        }
+    }
 
     save_profile(path, &updated)?;
     *profile_state.borrow_mut() = updated.clone();
