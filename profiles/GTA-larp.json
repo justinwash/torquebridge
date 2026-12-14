@@ -203,7 +203,7 @@
       "SteeringRange": 1.0,
       "SteeringCurve": 1.0,
       "ConstGain": 1.0,
-      "SineGain": 1.5,
+      "SineGain": 1.25,
       "SpringGain": 1.0,
       "DamperGain": 1.0
     },
