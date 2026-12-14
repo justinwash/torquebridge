@@ -9,8 +9,11 @@
 //!   countersteer as the car slides (front tyres align with the direction
 //!   of travel), so the wheel catches a slide by itself;
 //! - damper: firms up with speed;
-//! - constant: an optional push toward the slide, on top of the spring;
-//! - sine: the game's pad rumble (crashes, kerbs, rough ground);
+//! - constant: cornering weight (against the turn, by sideways g, as tyres
+//!   pull the wheel straight) and an optional push toward the slide;
+//! - sine: the strongest of the game's pad rumble, a jolt on impacts and
+//!   landings (a sudden change of speed, in g), and road texture (the car's
+//!   vertical motion);
 //! - on foot, paused or no packets: a light spring only.
 
 use crate::config::CalibrationConfig;
@@ -54,6 +57,24 @@ pub struct LarpConfig {
     pub rumble_gain: f32,
     pub rumble_low_period_ms: i32,
     pub rumble_high_period_ms: i32,
+    /// Constant force against the turn (0-1 of full) at `corner_full_g` of
+    /// sideways acceleration: the wheel weighs more in a hard corner.
+    pub corner_weight: f32,
+    pub corner_full_g: f32,
+    /// Impacts and landings: a change of speed between frames past
+    /// `jolt_from_g` starts a jolt, full at `jolt_full_g`; it dies away over
+    /// about `jolt_ms`, as vibration of `jolt_period_ms`.
+    pub jolt_gain: f32,
+    pub jolt_from_g: f32,
+    pub jolt_full_g: f32,
+    pub jolt_ms: f32,
+    pub jolt_period_ms: i32,
+    /// Road texture from the car's vertical motion, as `jolt_*` but small.
+    pub texture_gain: f32,
+    pub texture_from_g: f32,
+    pub texture_full_g: f32,
+    pub texture_ms: f32,
+    pub texture_period_ms: i32,
     /// Spring when not at the wheel (on foot, paused, no packets).
     pub idle_spring: f32,
     /// Flip the direction of the slide center and push (if the wheel turns
@@ -80,6 +101,18 @@ impl Default for LarpConfig {
             rumble_gain: 0.35,
             rumble_low_period_ms: 60,
             rumble_high_period_ms: 25,
+            corner_weight: 0.3,
+            corner_full_g: 1.0,
+            jolt_gain: 0.7,
+            jolt_from_g: 2.5,
+            jolt_full_g: 12.0,
+            jolt_ms: 180.0,
+            jolt_period_ms: 45,
+            texture_gain: 0.15,
+            texture_from_g: 0.3,
+            texture_full_g: 2.0,
+            texture_ms: 80.0,
+            texture_period_ms: 20,
             idle_spring: 0.1,
             invert: false,
         }
@@ -109,6 +142,8 @@ pub struct CarState {
 pub const PLAYING: u8 = 1;
 pub const SEATED: u8 = 2;
 pub const AT_WHEEL: u8 = 4;
+/// The packet carries a new game frame (not a heartbeat).
+pub const FRESH: u8 = 8;
 
 impl CarState {
     pub fn parse(b: &[u8]) -> Option<CarState> {
@@ -164,7 +199,60 @@ pub fn slide_deg(state: &CarState) -> f32 {
     state.speed_right.atan2(state.speed_fwd.abs()).to_degrees()
 }
 
-pub fn forces(state: Option<&CarState>, c: &LarpConfig) -> Forces {
+const G: f32 = 9.81;
+
+/// Impacts and road feel from the change between frames, each 0 to 1 and
+/// dying away between packets.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Shocks {
+    pub jolt: f32,
+    pub texture: f32,
+}
+
+fn ramp(v: f32, from: f32, full: f32) -> f32 {
+    ((v - from) / (full - from).max(0.01)).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Default)]
+pub struct ShockTracker {
+    last: Option<CarState>,
+    pub shocks: Shocks,
+}
+
+impl ShockTracker {
+    /// A packet: a fresh frame at the wheel is compared with the last one.
+    pub fn feed(&mut self, s: &CarState, c: &LarpConfig) {
+        if !s.at_wheel() {
+            self.last = None;
+            return;
+        }
+        if s.flags & FRESH == 0 {
+            return;
+        }
+        if let Some(p) = self.last {
+            let dt_us = s.t_us.saturating_sub(p.t_us);
+            if (1_000..=200_000).contains(&dt_us) {
+                let dt = dt_us as f32 * 1e-6;
+                let horizontal = (s.speed_fwd - p.speed_fwd).hypot(s.speed_right - p.speed_right) / dt / G;
+                let vertical = (s.speed_up - p.speed_up).abs() / dt / G;
+                let jolt = ramp(horizontal.max(vertical), c.jolt_from_g, c.jolt_full_g);
+                let texture = ramp(vertical, c.texture_from_g, c.texture_full_g);
+                self.shocks.jolt = self.shocks.jolt.max(jolt);
+                self.shocks.texture = self.shocks.texture.max(texture);
+            }
+        }
+        self.last = Some(*s);
+    }
+
+    /// Time passing: each dies away over its time.
+    pub fn decay(&mut self, elapsed: Duration, c: &LarpConfig) {
+        let ms = elapsed.as_secs_f32() * 1000.0;
+        self.shocks.jolt *= (-ms / c.jolt_ms.max(1.0)).exp();
+        self.shocks.texture *= (-ms / c.texture_ms.max(1.0)).exp();
+    }
+}
+
+pub fn forces(state: Option<&CarState>, shocks: Shocks, c: &LarpConfig) -> Forces {
     let idle = Forces {
         spring: c.idle_spring,
         spring_saturation: c.spring_saturation,
@@ -179,19 +267,32 @@ pub fn forces(state: Option<&CarState>, c: &LarpConfig) -> Forces {
     let slide = slide_deg(s) * fade;
     let sign = if c.invert { -1.0 } else { 1.0 };
     let rumble = s.rumble_low.max(s.rumble_high).clamp(0.0, 1.0);
+    let rumble_period_ms = if s.rumble_low >= s.rumble_high {
+        c.rumble_low_period_ms
+    } else {
+        c.rumble_high_period_ms
+    };
+    // The strongest vibration wins the one sine effect, with its period.
+    let (vibration, period) = [
+        (rumble * c.rumble_gain, rumble_period_ms),
+        (shocks.jolt * c.jolt_gain, c.jolt_period_ms),
+        (shocks.texture * c.texture_gain, c.texture_period_ms),
+    ]
+    .into_iter()
+    .fold((0.0, rumble_period_ms), |best, v| if v.0 > best.0 { v } else { best });
+    // Turning right the car accelerates to the right; the tyres pull the
+    // wheel back left.
+    let corner = -c.corner_weight * (s.accel_right / (c.corner_full_g.max(0.1) * G)).clamp(-1.0, 1.0);
+    let push = c.slide_push * (slide / c.slide_full_deg.max(1.0)).clamp(-1.0, 1.0);
     Forces {
         spring: (c.spring_base + c.spring_speed * sf).clamp(0.0, 1.0),
         spring_saturation: c.spring_saturation.clamp(0.0, 1.0),
         spring_center: sign
             * (slide * c.slide_center_per_deg).clamp(-c.slide_center_max, c.slide_center_max),
         damper: (c.damper_base + c.damper_speed * sf).clamp(0.0, 1.0),
-        constant: sign * c.slide_push * (slide / c.slide_full_deg.max(1.0)).clamp(-1.0, 1.0),
-        rumble: rumble * c.rumble_gain,
-        rumble_period_ms: if s.rumble_low >= s.rumble_high {
-            c.rumble_low_period_ms
-        } else {
-            c.rumble_high_period_ms
-        },
+        constant: (sign * (corner + push)).clamp(-1.0, 1.0),
+        rumble: vibration.clamp(0.0, 1.0),
+        rumble_period_ms: period,
     }
 }
 
@@ -254,6 +355,8 @@ pub fn commands(f: &Forces, cal: &CalibrationConfig) -> Vec<WheelCommand> {
 const STALE: Duration = Duration::from_millis(250);
 /// The commands are sent again at least this often even when unchanged.
 const REFRESH: Duration = Duration::from_millis(250);
+/// ... and no more often than this (jolts change them at every poll).
+const MIN_GAP: Duration = Duration::from_millis(15);
 
 pub struct LarpRuntime {
     socket: UdpSocket,
@@ -262,13 +365,24 @@ pub struct LarpRuntime {
     state: Option<(CarState, Instant)>,
     sent: Option<(Vec<WheelCommand>, Instant)>,
     packets: u64,
+    shocks: ShockTracker,
+    polled: Option<Instant>,
 }
 
 impl LarpRuntime {
     pub fn bind(config: LarpConfig, calibration: CalibrationConfig) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(("127.0.0.1", config.port))?;
         socket.set_nonblocking(true)?;
-        Ok(Self { socket, config, calibration, state: None, sent: None, packets: 0 })
+        Ok(Self {
+            socket,
+            config,
+            calibration,
+            state: None,
+            sent: None,
+            packets: 0,
+            shocks: ShockTracker::default(),
+            polled: None,
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -292,18 +406,26 @@ impl LarpRuntime {
     /// Reads every waiting packet, keeps the newest, and returns the wheel
     /// commands when they changed (or are due again).
     pub fn poll(&mut self) -> Option<RuntimeUpdate> {
+        let now = Instant::now();
+        if let Some(at) = self.polled.replace(now) {
+            self.shocks.decay(now - at, &self.config);
+        }
         let mut buf = [0u8; 128];
         while let Ok(n) = self.socket.recv(&mut buf) {
             if let Some(s) = CarState::parse(&buf[..n]) {
-                self.state = Some((s, Instant::now()));
+                self.shocks.feed(&s, &self.config);
+                self.state = Some((s, now));
                 self.packets += 1;
             }
         }
         let live = self.state.filter(|(_, at)| at.elapsed() < STALE).map(|(s, _)| s);
-        let commands = commands(&forces(live.as_ref(), &self.config), &self.calibration);
+        let shocks = if live.is_some() { self.shocks.shocks } else { Shocks::default() };
+        let commands = commands(&forces(live.as_ref(), shocks, &self.config), &self.calibration);
         let due = match &self.sent {
             None => true,
-            Some((last, at)) => *last != commands || at.elapsed() >= REFRESH,
+            Some((last, at)) => {
+                (*last != commands && at.elapsed() >= MIN_GAP) || at.elapsed() >= REFRESH
+            }
         };
         if !due {
             return None;
@@ -318,11 +440,17 @@ mod tests {
     use super::*;
 
     fn packet(flags: u8, fwd: f32, right: f32, rumble: (f32, f32)) -> Vec<u8> {
+        moving(flags, 0, [fwd, right, 0.0], 0.0, rumble)
+    }
+
+    fn moving(flags: u8, t_us: u64, speed: [f32; 3], accel_right: f32, rumble: (f32, f32)) -> Vec<u8> {
         let mut b = vec![0u8; 64];
         b[0..4].copy_from_slice(b"LRPC");
         b[4..6].copy_from_slice(&1u16.to_le_bytes());
         b[6] = flags;
-        let floats = [fwd, right, 0.0, 0.0, 0.0, 0.0, rumble.0, rumble.1, 0.0, 0.033];
+        b[16..24].copy_from_slice(&t_us.to_le_bytes());
+        let [fwd, right, up] = speed;
+        let floats = [fwd, right, up, 0.0, 0.0, accel_right, rumble.0, rumble.1, 0.0, 0.033];
         for (i, v) in floats.iter().enumerate() {
             b[24 + i * 4..28 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -343,8 +471,8 @@ mod tests {
     fn idle_without_a_driver() {
         let c = LarpConfig::default();
         let on_foot = CarState::parse(&packet(PLAYING, 1.4, 0.0, (0.0, 0.0))).unwrap();
-        assert_eq!(forces(Some(&on_foot), &c).spring, c.idle_spring);
-        assert_eq!(forces(None, &c).constant, 0.0);
+        assert_eq!(forces(Some(&on_foot), Shocks::default(), &c).spring, c.idle_spring);
+        assert_eq!(forces(None, Shocks::default(), &c).constant, 0.0);
     }
 
     #[test]
@@ -352,18 +480,18 @@ mod tests {
         let c = LarpConfig::default();
         let slow = CarState::parse(&packet(PLAYING | AT_WHEEL, 2.0, 0.0, (0.0, 0.0))).unwrap();
         let fast = CarState::parse(&packet(PLAYING | AT_WHEEL, 30.0, 0.0, (0.0, 0.0))).unwrap();
-        assert!(forces(Some(&fast), &c).spring > forces(Some(&slow), &c).spring);
-        assert_eq!(forces(Some(&fast), &c).spring_center, 0.0);
+        assert!(forces(Some(&fast), Shocks::default(), &c).spring > forces(Some(&slow), Shocks::default(), &c).spring);
+        assert_eq!(forces(Some(&fast), Shocks::default(), &c).spring_center, 0.0);
         // 10 degrees of slide to the right: center moves right by 0.25.
         let r = 30.0 * 10f32.to_radians().tan();
         let sliding = CarState::parse(&packet(PLAYING | AT_WHEEL, 30.0, r, (0.0, 0.0))).unwrap();
-        let f = forces(Some(&sliding), &c);
+        let f = forces(Some(&sliding), Shocks::default(), &c);
         assert!((f.spring_center - 0.25).abs() < 1e-3, "{f:?}");
         let inverted = LarpConfig { invert: true, ..c.clone() };
-        assert!((forces(Some(&sliding), &inverted).spring_center + 0.25).abs() < 1e-3);
+        assert!((forces(Some(&sliding), Shocks::default(), &inverted).spring_center + 0.25).abs() < 1e-3);
         // no slide worked out while barely moving
         let creeping = CarState::parse(&packet(PLAYING | AT_WHEEL, 1.0, 1.0, (0.0, 0.0))).unwrap();
-        assert_eq!(forces(Some(&creeping), &c).spring_center, 0.0);
+        assert_eq!(forces(Some(&creeping), Shocks::default(), &c).spring_center, 0.0);
     }
 
     #[test]
@@ -371,9 +499,52 @@ mod tests {
         let c = LarpConfig::default();
         let low = CarState::parse(&packet(PLAYING | AT_WHEEL, 5.0, 0.0, (0.8, 0.2))).unwrap();
         let high = CarState::parse(&packet(PLAYING | AT_WHEEL, 5.0, 0.0, (0.1, 0.6))).unwrap();
-        assert_eq!(forces(Some(&low), &c).rumble_period_ms, c.rumble_low_period_ms);
-        assert_eq!(forces(Some(&high), &c).rumble_period_ms, c.rumble_high_period_ms);
-        assert!((forces(Some(&low), &c).rumble - 0.8 * c.rumble_gain).abs() < 1e-6);
+        assert_eq!(forces(Some(&low), Shocks::default(), &c).rumble_period_ms, c.rumble_low_period_ms);
+        assert_eq!(forces(Some(&high), Shocks::default(), &c).rumble_period_ms, c.rumble_high_period_ms);
+        assert!((forces(Some(&low), Shocks::default(), &c).rumble - 0.8 * c.rumble_gain).abs() < 1e-6);
+    }
+
+    #[test]
+    fn corners_weigh_against_the_turn() {
+        let c = LarpConfig::default();
+        let s = |a: f32| CarState::parse(&moving(PLAYING | AT_WHEEL, 0, [20.0, 0.0, 0.0], a, (0.0, 0.0))).unwrap();
+        assert_eq!(forces(Some(&s(0.0)), Shocks::default(), &c).constant, 0.0);
+        let right = forces(Some(&s(G * 0.5)), Shocks::default(), &c).constant;
+        assert!((right + 0.5 * c.corner_weight).abs() < 1e-5, "{right}");
+        assert!((forces(Some(&s(-3.0 * G)), Shocks::default(), &c).constant - c.corner_weight).abs() < 1e-5);
+        let inverted = LarpConfig { invert: true, ..c.clone() };
+        assert!(forces(Some(&s(G * 0.5)), Shocks::default(), &inverted).constant > 0.0);
+    }
+
+    #[test]
+    fn impacts_jolt_and_die_away_and_braking_does_not() {
+        let c = LarpConfig::default();
+        let at = PLAYING | AT_WHEEL | FRESH;
+        let feed = |t: &mut ShockTracker, t_us: u64, v: [f32; 3]| {
+            t.feed(&CarState::parse(&moving(at, t_us, v, 0.0, (0.0, 0.0))).unwrap(), &c)
+        };
+        let mut t = ShockTracker::default();
+        feed(&mut t, 0, [20.0, 0.0, 0.0]);
+        // hard braking, 1 g
+        feed(&mut t, 33_000, [20.0 - 0.033 * G, 0.0, 0.0]);
+        assert_eq!(t.shocks.jolt, 0.0);
+        // a wall: 19.7 m/s to 2 m/s in 33 ms, about 55 g
+        feed(&mut t, 66_000, [2.0, 0.0, 0.0]);
+        assert_eq!(t.shocks.jolt, 1.0);
+        let f = forces(Some(&CarState::parse(&moving(at, 66_000, [2.0, 0.0, 0.0], 0.0, (0.0, 0.0))).unwrap()), t.shocks, &c);
+        assert_eq!((f.rumble, f.rumble_period_ms), (c.jolt_gain, c.jolt_period_ms));
+        t.decay(Duration::from_millis(500), &c);
+        assert!(t.shocks.jolt < 0.1);
+        // a landing reads as vertical
+        let mut t = ShockTracker::default();
+        feed(&mut t, 0, [10.0, 0.0, -6.0]);
+        feed(&mut t, 33_000, [10.0, 0.0, 0.0]);
+        assert!(t.shocks.jolt > 0.5 && t.shocks.texture == 1.0, "{:?}", t.shocks);
+        // heartbeats (not fresh) and getting out leave it alone
+        let mut t = ShockTracker::default();
+        feed(&mut t, 0, [20.0, 0.0, 0.0]);
+        t.feed(&CarState::parse(&moving(PLAYING | AT_WHEEL, 33_000, [0.0; 3], 0.0, (0.0, 0.0))).unwrap(), &c);
+        assert_eq!(t.shocks.jolt, 0.0);
     }
 
     #[test]

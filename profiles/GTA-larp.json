@@ -278,6 +278,18 @@
     "RumbleGain": 0.35,
     "RumbleLowPeriodMs": 60,
     "RumbleHighPeriodMs": 25,
+    "CornerWeight": 0.3,
+    "CornerFullG": 1.0,
+    "JoltGain": 0.7,
+    "JoltFromG": 2.5,
+    "JoltFullG": 12.0,
+    "JoltMs": 180.0,
+    "JoltPeriodMs": 45,
+    "TextureGain": 0.15,
+    "TextureFromG": 0.3,
+    "TextureFullG": 2.0,
+    "TextureMs": 80.0,
+    "TexturePeriodMs": 20,
     "IdleSpring": 0.1,
     "Invert": false
   }
